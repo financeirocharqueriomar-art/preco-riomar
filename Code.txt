@@ -1,0 +1,1074 @@
+/**
+ * PREÇO DE VENDA — Charqueriomar
+ * Web app do Google Apps Script. Os dados ficam na aba "config" da planilha "App Preço de Venda".
+ *
+ * 1) Troque o PIN abaixo (é a senha do modo administrador).
+ * 2) Rode a função "instalar" uma vez (menu Executar).
+ * 3) Rode a função "criarAbaApp" uma vez: cria a aba "App" na planilha de custos,
+ *    com fórmulas puxando da aba "Custo 2026". Daí em diante, o app lê os custos,
+ *    rendimentos, embalagens e fretes dessa aba toda vez que abre.
+ * 4) Implantar > Nova implantação > App da Web
+ *    Executar como: Eu  |  Quem pode acessar: Qualquer pessoa
+ */
+const ADMIN_PIN = '1234';
+const PLANILHA_ID = '17h6QpeZlLRHTHlTrZ5TWpIY6ljP249mv1ILGp3c_gmw'; // planilha App Preço de Venda
+const CUSTOS_ID = '1iv0_tJufk9fWDjunfTpu-nawjnHN_C7rxpzFfy_NSVs';   // planilha Custo Detalhado Atual 08 2025
+const ABA_APP = 'App';                                              // aba com os custos que o app lê
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('Preço de venda')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function planilha_() {
+  // Usa a planilha "App Preço de Venda" do Drive da financeiro,
+  // mesmo que o script tenha sido criado avulso no Apps Script.
+  let ss = null;
+  try { ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) {}
+  return ss || SpreadsheetApp.openById(PLANILHA_ID);
+}
+
+function aba_() {
+  const ss = planilha_();
+  return ss.getSheetByName('config') || ss.insertSheet('config');
+}
+
+/** Lido pelo app ao abrir. */
+function getConfig() {
+  const v = aba_().getRange('A1').getValue();
+  const cfg = v ? JSON.parse(String(v)) : JSON.parse(JSON.stringify(SEED));
+  try { aplicarAbaApp_(cfg); } catch (e) { cfg._avisoCustos = 'Não foi possível ler a aba App: ' + e.message; }
+  return JSON.stringify(cfg);
+}
+
+/* ---------- Leitura da aba "App" da planilha de custos ---------- */
+
+function num_(v) {
+  if (typeof v === 'number') return v;
+  const t = String(v).replace(/[R$\s%]/g, '').replace(/\./g, '').replace(',', '.');
+  const n = parseFloat(t);
+  return isNaN(n) ? null : n;
+}
+
+function aplicarAbaApp_(cfg) {
+  const aba = SpreadsheetApp.openById(CUSTOS_ID).getSheetByName(ABA_APP);
+  if (!aba) return;
+  const linhas = aba.getDataRange().getValues().slice(1); // pula o cabeçalho
+  const todos = [];
+  (cfg.acabado || []).forEach(i => todos.push(i));
+  (cfg.produtos || []).forEach(p => (p.custos || []).forEach(i => todos.push(i)));
+  (cfg.embalagens || []).forEach(e => (e.custos || []).forEach(i => todos.push(i)));
+  (cfg.regioes || []).forEach(r => todos.push(r));
+  const porId = {}; todos.forEach(i => porId[i.id] = i);
+  const porNome = (lista, nome) => (lista || []).find(x => String(x.n).trim().toLowerCase() === String(nome).trim().toLowerCase());
+  const tipoDe = u => { u = String(u || '').toLowerCase(); return u.indexOf('rend') >= 0 ? 'rend' : (u.indexOf('%') >= 0 ? 'pct' : 'kg'); };
+
+  linhas.forEach(([grupo, item, valor, unidade, chave]) => {
+    if (!item && !chave) return;
+    let v = num_(valor); if (v === null) return;
+    const tipo = tipoDe(unidade);
+    if (tipo === 'rend' && v <= 1.5) v = v * 100;       // 0,58 -> 58%
+    if (tipo === 'pct' && v < 1 && v > 0) v = v * 100;    // 0,05 -> 5%
+    chave = String(chave || '').trim();
+    // matéria-prima de referência do produto (chave "pr2.mp")
+    if (/\.mp$/.test(chave)) { const p = (cfg.produtos || []).find(x => x.id === chave.slice(0, -3)); if (p) p.mp = v; return; }
+    if (chave && porId[chave]) { porId[chave].v = v; if (porId[chave].tipo !== undefined || tipo) porId[chave].tipo = porId[chave].tipo || tipo; return; }
+    // linha nova (sem chave): entra no grupo pelo nome
+    const g = String(grupo || '').trim(), novo = { id: 'app-' + Utilities.base64EncodeWebSafe(g + '|' + item).slice(0, 16), n: String(item), tipo: tipo, v: v };
+    if (/^gera/i.test(g)) { cfg.acabado.push(novo); return; }
+    if (/^frete/i.test(g)) { cfg.regioes.push({ id: novo.id, n: String(item), tipo: tipo === 'pct' ? 'pct' : 'kg', v: v }); return; }
+    const p = porNome(cfg.produtos, g); if (p) { (p.custos = p.custos || []).push(novo); return; }
+    const e = porNome(cfg.embalagens, g); if (e) { (e.custos = e.custos || []).push(novo); return; }
+  });
+}
+
+/** Rode uma vez: cria a aba "App" na planilha de custos, com fórmulas ligadas à "Custo 2026". */
+function criarAbaApp() {
+  const ss = SpreadsheetApp.openById(CUSTOS_ID);
+  if (ss.getSheetByName(ABA_APP)) throw new Error('A aba "App" já existe na planilha de custos.');
+  const a = ss.insertSheet(ABA_APP);
+  const C = "'Custo 2026'!", M = "'CUSTO MARLON'!";
+  const L = [];
+  const add = (grupo, item, formula, unidade, chave) => L.push([grupo, item, formula, unidade, chave]);
+  // Custos gerais (R$ por kg de produto pronto)
+  add('Geral', 'Custos indiretos', '=' + C + 'L6', 'R$/kg', 'g1');
+  add('Geral', 'Folha de pagamento', '=' + C + 'L2', 'R$/kg', 'g2');
+  add('Geral', 'Sal', '=' + C + 'L15*' + C + 'M15', 'R$/kg', 'g3');
+  add('Geral', 'Financeiro', '=' + C + 'L1', 'R$/kg', 'g4');
+  // Produtos: rendimento e preço de referência da matéria-prima
+  [['Ponta de Agulha', 'pr2', 'A2', 'B2'], ['Dianteiro', 'pr3', 'C2', 'D2'], ['Cupim', 'pr4', 'E2', 'F2'],
+   ['Capa', 'pr5', 'G2', 'H2'], ['Peito', 'pr6', 'I2', 'J2'], ['Coxão', 'pr7', 'K2', 'L2']].forEach(([n, id, mp, rd]) => {
+    add(n, 'Rendimento da carne', '=' + M + rd, 'rendimento', id.replace('pr', '') === '2' ? 'pa1' : { pr3: 'di1', pr4: 'cu1', pr5: 'ca1', pr6: 'pe1', pr7: 'co1' }[id]);
+    add(n, 'Preço de referência da matéria-prima', '=' + M + mp, 'R$/kg', id + '.mp');
+  });
+  // Embalagens: caixa, saco plástico e fita por kg (linhas 16, 17 e 18 da Custo 2026)
+  [['Caixa 30 kg — saco 30 kg', 'B', 'e30'], ['Caixa 30 kg — pacotes de 5 kg', 'C', 'e305'], ['Caixa 30 kg — pacotes de 1 kg', 'D', 'e301'],
+   ['Caixa 30 kg — pacotes de 500 g', 'E', 'e30500'], ['Caixa 10 kg — saco 10 kg', 'F', 'e10'], ['Caixa 10 kg — pacotes de 5 kg', 'G', 'e105'],
+   ['Caixa 10 kg — pacotes de 500 g', 'H', 'e10500'], ['Caixa 10 kg — pacotes de 400 g', 'I', 'e10400'], ['Caixa 5 kg — pacotes de 250 g', 'J', 'e5250']].forEach(([n, col, id]) => {
+    add(n, 'Caixa', '=' + C + col + '16', 'R$/kg', id + 'a');
+    add(n, 'Saco plástico', '=' + C + col + '17', 'R$/kg', id + 'b');
+    add(n, 'Fita de arquear / ribbon', '=' + C + col + '18', 'R$/kg', id + 'c');
+  });
+  // Fretes (R$ por kg)
+  add('Frete', 'Porto Velho / RO', '=' + C + 'M26', 'R$/kg', 'g-pvh');
+  add('Frete', 'Acre', '=' + C + 'M27', 'R$/kg', 'g-ac');
+  add('Frete', 'Cruzeiro do Sul', '=' + C + 'M29', 'R$/kg', 'g-czs');
+  add('Frete', 'Manaus', '=' + C + 'M24', 'R$/kg', 'g-mao');
+  add('Frete', 'Roraima', '=' + C + 'M25', 'R$/kg', 'g-rr');
+  add('Frete', 'Bahia', '=' + C + 'M23', 'R$/kg', 'g-ba');
+  add('Frete', 'Pernambuco', '=' + C + 'M28', 'R$/kg', 'g-pe');
+  add('Frete', 'Pernambuco + operador Juarez', '=' + C + 'M28+' + C + 'M30', 'R$/kg', 'g-jz');
+
+  a.getRange(1, 1, 1, 5).setValues([['Grupo', 'Item', 'Valor', 'Unidade', 'Chave (não alterar)']]).setFontWeight('bold').setBackground('#8E1F1B').setFontColor('#FFFFFF');
+  a.getRange(2, 1, L.length, 5).setValues(L);
+  a.getRange(2, 3, L.length, 1).setNumberFormat('0.0000');
+  a.setFrozenRows(1);
+  a.autoResizeColumns(1, 5);
+  a.getRange(L.length + 3, 1).setValue('Para incluir um custo novo: escreva o Grupo (Geral, Frete, nome do produto ou da embalagem), o Item, o Valor e a Unidade (R$/kg, % ou rendimento). Deixe a Chave em branco.');
+}
+
+function checkPin(pin) {
+  return String(pin) === String(ADMIN_PIN);
+}
+
+/** Chamado pelo app no modo administrador. */
+function saveConfig(json, pin) {
+  if (!checkPin(pin)) throw new Error('PIN inválido');
+  JSON.parse(json); // garante que é um JSON válido
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const a = aba_();
+    a.getRange('A1').setNumberFormat('@').setValue(json);
+    a.getRange('B1').setValue(new Date());
+  } finally {
+    lock.releaseLock();
+  }
+  return true;
+}
+
+/** Rode uma vez para gravar os dados iniciais na aba "config". */
+function instalar() {
+  const a = aba_();
+  a.getRange('A1').setNumberFormat('@').setValue(JSON.stringify(SEED));
+  a.getRange('B1').setValue(new Date());
+  a.getRange('A2').setValue('Não edite a célula A1 à mão — use o modo administrador do app.');
+}
+
+const SEED = {
+ "acabado": [
+  {
+   "id": "g1",
+   "n": "Custos indiretos",
+   "tipo": "kg",
+   "v": 1.5833
+  },
+  {
+   "id": "g2",
+   "n": "Folha de pagamento",
+   "tipo": "kg",
+   "v": 1.8323
+  },
+  {
+   "id": "g3",
+   "n": "Sal (0,30 kg × R$ 0,91)",
+   "tipo": "kg",
+   "v": 0.273
+  },
+  {
+   "id": "g4",
+   "n": "Financeiro",
+   "tipo": "kg",
+   "v": 0.84
+  }
+ ],
+ "clientes": [
+  {
+   "id": "c1",
+   "itens": [
+    {
+     "id": "c1a",
+     "n": "Acordos comerciais",
+     "p": 11
+    },
+    {
+     "id": "c1b",
+     "n": "Comissão Rosarial",
+     "p": 1.5,
+     "rep": "r4"
+    },
+    {
+     "id": "c1c",
+     "n": "Royalties",
+     "p": 3
+    },
+    {
+     "id": "c1d",
+     "n": "Balcão",
+     "p": 5
+    },
+    {
+     "id": "c1e",
+     "n": "Juros ref. antecipação",
+     "p": 2.8
+    }
+   ],
+   "n": "Novo Atacado",
+   "reg": "",
+   "rep": "r4"
+  },
+  {
+   "id": "c2",
+   "itens": [
+    {
+     "id": "c2a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c2b",
+     "n": "Verba crescimento",
+     "p": 2.5
+    },
+    {
+     "id": "c2d",
+     "n": "Comissão Rosarial",
+     "p": 1.5,
+     "rep": "r4"
+    },
+    {
+     "id": "c2e",
+     "n": "Royalties",
+     "p": 3
+    },
+    {
+     "id": "c2f",
+     "n": "Balcão",
+     "p": 5
+    },
+    {
+     "id": "c2c",
+     "n": "Juros ref. antecipação",
+     "p": 2.8
+    }
+   ],
+   "n": "Sendas",
+   "reg": "",
+   "rep": "r4"
+  },
+  {
+   "id": "c3",
+   "itens": [
+    {
+     "id": "c3a",
+     "rep": "r12",
+     "n": "Comissão Assis"
+    }
+   ],
+   "n": "Coimbra",
+   "reg": "",
+   "rep": "r12"
+  },
+  {
+   "id": "c4",
+   "itens": [
+    {
+     "id": "c4a",
+     "rep": "r12",
+     "n": "Comissão Assis"
+    }
+   ],
+   "n": "Brasil Distribuidora",
+   "reg": "",
+   "rep": "r12"
+  },
+  {
+   "id": "c5",
+   "itens": [
+    {
+     "id": "c5a",
+     "n": "Acordo comercial",
+     "p": 2
+    },
+    {
+     "id": "c5b",
+     "n": "Comissão Megafrios",
+     "rep": "r5"
+    }
+   ],
+   "n": "Mega Bom",
+   "reg": "",
+   "rep": "r5"
+  },
+  {
+   "id": "c6",
+   "itens": [
+    {
+     "id": "c6a",
+     "n": "Acordo comercial",
+     "p": 4
+    },
+    {
+     "id": "c6b",
+     "n": "Comissão Megafrios",
+     "rep": "r5"
+    }
+   ],
+   "n": "Hiperideal",
+   "reg": "",
+   "rep": "r5"
+  },
+  {
+   "id": "c7",
+   "itens": [
+    {
+     "id": "c7a",
+     "n": "Acordo comercial",
+     "p": 3
+    },
+    {
+     "id": "c7b",
+     "n": "Comissão Megafrios",
+     "rep": "r5"
+    }
+   ],
+   "n": "Kipreço",
+   "reg": "",
+   "rep": "r5"
+  },
+  {
+   "id": "c8",
+   "itens": [
+    {
+     "id": "c8a",
+     "n": "Acordo comercial",
+     "p": 3
+    },
+    {
+     "id": "c8b",
+     "n": "Comissão Megafrios",
+     "rep": "r5"
+    }
+   ],
+   "n": "Redemix",
+   "reg": "",
+   "rep": "r5"
+  },
+  {
+   "id": "c9",
+   "itens": [
+    {
+     "id": "c9a",
+     "n": "Acordo comercial",
+     "p": 0.5
+    },
+    {
+     "id": "c9b",
+     "n": "Comissão Juarez",
+     "rep": "r7"
+    }
+   ],
+   "n": "Mauriceia",
+   "reg": "",
+   "rep": "r7"
+  },
+  {
+   "id": "c10",
+   "itens": [
+    {
+     "id": "c10a",
+     "n": "Acordo comercial",
+     "p": 6.5
+    },
+    {
+     "id": "c10b",
+     "n": "Comissão Assis",
+     "rep": "r11"
+    }
+   ],
+   "n": "Atacadão",
+   "reg": "",
+   "rep": "r11"
+  },
+  {
+   "id": "c18",
+   "n": "Atacadão",
+   "rep": "r13",
+   "reg": "",
+   "itens": [
+    {
+     "id": "c18a",
+     "n": "Acordo comercial",
+     "p": 6.5
+    },
+    {
+     "id": "c18b",
+     "n": "Comissão Assis",
+     "rep": "r13"
+    }
+   ]
+  },
+  {
+   "id": "c11",
+   "itens": [
+    {
+     "id": "c11a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c11b",
+     "n": "Verba crescimento",
+     "p": 2.5
+    },
+    {
+     "id": "c11c",
+     "n": "Comissão Assis",
+     "rep": "r11"
+    }
+   ],
+   "n": "Assaí",
+   "reg": "",
+   "rep": "r11"
+  },
+  {
+   "id": "c19",
+   "n": "Assaí",
+   "rep": "r13",
+   "reg": "",
+   "itens": [
+    {
+     "id": "c19a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c19b",
+     "n": "Verba crescimento",
+     "p": 2.5
+    },
+    {
+     "id": "c19c",
+     "n": "Comissão Assis",
+     "rep": "r13"
+    }
+   ]
+  },
+  {
+   "id": "c12",
+   "itens": [
+    {
+     "id": "c12a",
+     "n": "Acordo comercial",
+     "p": 6
+    },
+    {
+     "id": "c12b",
+     "n": "Comissão Assis",
+     "rep": "r11"
+    }
+   ],
+   "n": "DB Super",
+   "reg": "",
+   "rep": "r11"
+  },
+  {
+   "id": "c20",
+   "n": "DB Super",
+   "rep": "r13",
+   "reg": "",
+   "itens": [
+    {
+     "id": "c20a",
+     "n": "Acordo comercial",
+     "p": 6
+    },
+    {
+     "id": "c20b",
+     "n": "Comissão Assis",
+     "rep": "r13"
+    }
+   ]
+  },
+  {
+   "id": "c13",
+   "itens": [
+    {
+     "id": "c13a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c13b",
+     "n": "Comissão Assis",
+     "rep": "r11"
+    }
+   ],
+   "n": "WMS Sup",
+   "reg": "",
+   "rep": "r11"
+  },
+  {
+   "id": "c21",
+   "n": "WMS Sup",
+   "rep": "r13",
+   "reg": "",
+   "itens": [
+    {
+     "id": "c21a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c21b",
+     "n": "Comissão Assis",
+     "rep": "r13"
+    }
+   ]
+  },
+  {
+   "id": "c14",
+   "itens": [
+    {
+     "id": "c14a",
+     "n": "Acordo comercial",
+     "p": 1
+    },
+    {
+     "id": "c14b",
+     "n": "Verba crescimento",
+     "p": 2.5
+    },
+    {
+     "id": "c14c",
+     "n": "Comissão Norte Repres",
+     "rep": "r6"
+    }
+   ],
+   "n": "Sendas",
+   "reg": "",
+   "rep": "r6"
+  },
+  {
+   "id": "c15",
+   "itens": [
+    {
+     "id": "c15a",
+     "n": "Acordo comercial",
+     "p": 6.5
+    },
+    {
+     "id": "c15b",
+     "n": "Comissão Norte Repres",
+     "rep": "r6"
+    }
+   ],
+   "n": "Atacadão",
+   "reg": "",
+   "rep": "r6"
+  },
+  {
+   "id": "c16",
+   "itens": [
+    {
+     "id": "c16a",
+     "n": "Acordo comercial",
+     "p": 4
+    },
+    {
+     "id": "c16b",
+     "n": "Comissão Norte Repres",
+     "rep": "r6"
+    }
+   ],
+   "n": "Vitória Sup",
+   "reg": "",
+   "rep": "r6"
+  },
+  {
+   "id": "c17",
+   "itens": [
+    {
+     "id": "c17a",
+     "n": "Acordo comercial",
+     "p": 6
+    },
+    {
+     "id": "c17b",
+     "n": "Comissão Norte Repres",
+     "rep": "r6"
+    }
+   ],
+   "n": "DB Super",
+   "reg": "",
+   "rep": "r6"
+  }
+ ],
+ "embalagens": [
+  {
+   "custos": [
+    {
+     "id": "e30a",
+     "n": "Caixa 30 kg (R$ 5,35 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.1783
+    },
+    {
+     "id": "e30b",
+     "n": "Saco plástico 30 kg (R$ 3,56 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.1187
+    },
+    {
+     "id": "e30c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0027
+    }
+   ],
+   "id": "e30",
+   "n": "Caixa 30 kg — saco 30 kg"
+  },
+  {
+   "custos": [
+    {
+     "id": "e305a",
+     "n": "Caixa 30 kg (R$ 5,35 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.1783
+    },
+    {
+     "id": "e305b",
+     "n": "Saco plástico 5 kg (6 × R$ 1,13 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.226
+    },
+    {
+     "id": "e305c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0027
+    }
+   ],
+   "id": "e305",
+   "n": "Caixa 30 kg — pacotes de 5 kg"
+  },
+  {
+   "custos": [
+    {
+     "id": "e301a",
+     "n": "Caixa 30 kg (R$ 5,35 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.1783
+    },
+    {
+     "id": "e301b",
+     "n": "Saco plástico 1 kg (R$ 0,38)",
+     "tipo": "kg",
+     "v": 0.38
+    },
+    {
+     "id": "e301c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0027
+    }
+   ],
+   "id": "e301",
+   "n": "Caixa 30 kg — pacotes de 1 kg"
+  },
+  {
+   "custos": [
+    {
+     "id": "e30500a",
+     "n": "Caixa 30 kg (R$ 5,35 ÷ 30)",
+     "tipo": "kg",
+     "v": 0.1783
+    },
+    {
+     "id": "e30500b",
+     "n": "Saco plástico 500 g",
+     "tipo": "kg",
+     "v": 0.35
+    },
+    {
+     "id": "e30500c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0027
+    }
+   ],
+   "id": "e30500",
+   "n": "Caixa 30 kg — pacotes de 500 g"
+  },
+  {
+   "custos": [
+    {
+     "id": "e10a",
+     "n": "Caixa 10 kg (R$ 3,41 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.341
+    },
+    {
+     "id": "e10b",
+     "n": "Saco plástico 10 kg",
+     "tipo": "kg",
+     "v": 0.2055
+    },
+    {
+     "id": "e10c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0052
+    }
+   ],
+   "id": "e10",
+   "n": "Caixa 10 kg — saco 10 kg"
+  },
+  {
+   "custos": [
+    {
+     "id": "e105a",
+     "n": "Caixa 10 kg (R$ 3,41 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.341
+    },
+    {
+     "id": "e105b",
+     "n": "Saco plástico 5 kg (R$ 1,13 ÷ 5)",
+     "tipo": "kg",
+     "v": 0.226
+    },
+    {
+     "id": "e105c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0052
+    }
+   ],
+   "id": "e105",
+   "n": "Caixa 10 kg — pacotes de 5 kg"
+  },
+  {
+   "custos": [
+    {
+     "id": "e10500a",
+     "n": "Caixa 10 kg (R$ 3,41 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.341
+    },
+    {
+     "id": "e10500b",
+     "n": "Saco plástico 500 g (20 × R$ 0,35 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.7
+    },
+    {
+     "id": "e10500c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0052
+    }
+   ],
+   "id": "e10500",
+   "n": "Caixa 10 kg — pacotes de 500 g"
+  },
+  {
+   "custos": [
+    {
+     "id": "e10400a",
+     "n": "Caixa 10 kg (R$ 3,41 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.341
+    },
+    {
+     "id": "e10400b",
+     "n": "Saco plástico 400 g (25 × R$ 0,35 ÷ 10)",
+     "tipo": "kg",
+     "v": 0.875
+    },
+    {
+     "id": "e10400c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0052
+    }
+   ],
+   "id": "e10400",
+   "n": "Caixa 10 kg — pacotes de 400 g"
+  },
+  {
+   "custos": [
+    {
+     "id": "e5250a",
+     "n": "Caixa (R$ 3,41 ÷ 5)",
+     "tipo": "kg",
+     "v": 0.682
+    },
+    {
+     "id": "e5250b",
+     "n": "Saco plástico 250 g (20 × R$ 0,38 ÷ 5)",
+     "tipo": "kg",
+     "v": 1.52
+    },
+    {
+     "id": "e5250c",
+     "n": "Fita de arquear / ribbon",
+     "tipo": "kg",
+     "v": 0.0102
+    }
+   ],
+   "id": "e5250",
+   "n": "Caixa 5 kg — pacotes de 250 g"
+  }
+ ],
+ "padrao": [
+  {
+   "id": "d1",
+   "n": "Acordos comerciais",
+   "p": null
+  },
+  {
+   "id": "d2",
+   "n": "Royalties",
+   "p": null
+  },
+  {
+   "id": "d3",
+   "n": "Balcão",
+   "p": null
+  },
+  {
+   "id": "d4",
+   "n": "Juros ref. antecipação",
+   "p": 2.8
+  }
+ ],
+ "produtos": [
+  {
+   "custos": [
+    {
+     "id": "pa1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 58
+    }
+   ],
+   "id": "pr2",
+   "mp": 18,
+   "n": "Ponta de Agulha"
+  },
+  {
+   "custos": [
+    {
+     "id": "di1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 55
+    }
+   ],
+   "id": "pr3",
+   "mp": 18,
+   "n": "Dianteiro"
+  },
+  {
+   "custos": [
+    {
+     "id": "cu1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 70
+    }
+   ],
+   "id": "pr4",
+   "mp": 20,
+   "n": "Cupim"
+  },
+  {
+   "custos": [
+    {
+     "id": "ca1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 75
+    }
+   ],
+   "id": "pr5",
+   "mp": 26,
+   "n": "Capa"
+  },
+  {
+   "custos": [
+    {
+     "id": "pe1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 75
+    }
+   ],
+   "id": "pr6",
+   "mp": 22,
+   "n": "Peito"
+  },
+  {
+   "custos": [
+    {
+     "id": "co1",
+     "n": "Rendimento da carne",
+     "tipo": "rend",
+     "v": 70
+    }
+   ],
+   "id": "pr7",
+   "n": "Coxão"
+  },
+  {
+   "custos": [],
+   "id": "pr1",
+   "n": "Rojão"
+  }
+ ],
+ "regioes": [
+  {
+   "id": "g-pvh",
+   "n": "Porto Velho / RO",
+   "tipo": "kg",
+   "v": 0.65
+  },
+  {
+   "id": "g-ac",
+   "n": "Acre",
+   "tipo": "kg",
+   "v": 1
+  },
+  {
+   "id": "g-czs",
+   "n": "Cruzeiro do Sul",
+   "tipo": "kg",
+   "v": 1.65
+  },
+  {
+   "id": "g-mao",
+   "n": "Manaus",
+   "tipo": "kg",
+   "v": 1.18
+  },
+  {
+   "id": "g-rr",
+   "n": "Roraima",
+   "tipo": "kg",
+   "v": 1.83
+  },
+  {
+   "id": "g-ba",
+   "n": "Bahia",
+   "tipo": "kg",
+   "v": 0.95
+  },
+  {
+   "id": "g-pe",
+   "n": "Pernambuco",
+   "tipo": "kg",
+   "v": 0.94
+  },
+  {
+   "id": "g-jz",
+   "n": "Pernambuco + operador Juarez",
+   "tipo": "kg",
+   "v": 1.54
+  }
+ ],
+ "reps": [
+  {
+   "id": "r3",
+   "n": "Primitivo",
+   "p": 2,
+   "regs": [
+    "g-pe"
+   ]
+  },
+  {
+   "id": "r5",
+   "n": "Megafrios",
+   "p": 2,
+   "regs": [
+    "g-ba"
+   ]
+  },
+  {
+   "id": "r6",
+   "n": "Norte Repres",
+   "p": 2,
+   "regs": [
+    "g-mao",
+    "g-rr"
+   ]
+  },
+  {
+   "exc": {
+    "cada": 30,
+    "prod": "pr1",
+    "rs": 8,
+    "tipo": "kg"
+   },
+   "id": "r7",
+   "n": "Juarez",
+   "p": 2,
+   "regs": [
+    "g-jz"
+   ],
+   "tipo": "pct"
+  },
+  {
+   "id": "r8",
+   "n": "Claudiney",
+   "p": 2
+  },
+  {
+   "id": "r9",
+   "n": "Isaac",
+   "p": 2,
+   "regs": [
+    "g-ac",
+    "g-czs"
+   ]
+  },
+  {
+   "id": "r10",
+   "n": "Ellen",
+   "p": 2,
+   "regs": [
+    "g-mao",
+    "g-rr"
+   ]
+  },
+  {
+   "id": "r4",
+   "n": "Rosarial",
+   "p": 1.5
+  },
+  {
+   "id": "r11",
+   "n": "Assis — venda direta",
+   "p": 4,
+   "regs": [
+    "g-pvh"
+   ]
+  },
+  {
+   "id": "r13",
+   "n": "Assis — frete CIF",
+   "p": 3,
+   "regs": [
+    "g-pvh"
+   ]
+  },
+  {
+   "id": "r12",
+   "n": "Assis — retirada na indústria",
+   "p": 3
+  }
+ ]
+};
