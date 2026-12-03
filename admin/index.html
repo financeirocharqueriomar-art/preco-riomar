@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PREÇO ADM</title>
+<!-- Ícone da tela de início (iPhone/iPad) e do Android -->
+<link rel="apple-touch-icon" sizes="180x180" href="../icone-180.png">
+<link rel="icon" type="image/png" sizes="512x512" href="../icone-512.png">
+<link rel="manifest" href="manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="PREÇO ADM">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#ffffff">
+<style>
+  html,body{margin:0;height:100%;background:#fff}
+  body{padding-top:env(safe-area-inset-top);box-sizing:border-box}
+  iframe{display:block;border:0;width:100%;height:100%}
+  .load{position:fixed;inset:0;display:grid;place-items:center;font:16px system-ui,sans-serif;color:#6E625A;pointer-events:none}
+  .load img{width:120px;display:block;margin:0 auto 10px}
+</style>
+</head>
+<body>
+<div class="load" id="load"><div><img src="../icone-512.png" alt=""><div>Carregando…</div></div></div>
+<iframe id="app" title="Preço de venda" allow="clipboard-write"></iframe>
+<script>
+  // >>> COLE AQUI o link /exec do Apps Script (Implantar > Gerenciar implantações) <<<
+  const APP_URL = 'https://script.google.com/macros/s/AKfycbxsJqP-tsQ2PUzaTCtXBRhhxzfzuCOwix9eZKnpmDcPpNAdZZn9CnJ0S8LoGk8V1-iJ/exec';
+  const f = document.getElementById('app');
+  f.addEventListener('load', () => { document.getElementById('load').style.display = 'none'; });
+  f.src = APP_URL;
+</script>
+</body>
+</html>
